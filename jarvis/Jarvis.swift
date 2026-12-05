@@ -22,9 +22,12 @@ final class JarvisLive: @unchecked Sendable {
   private var recvMessages = 0
   private var recvAudio = 0
   private var inputInfo = "micro ?"
+  private var taps = 0
+  private var restarts = 0
+  private var observer: NSObjectProtocol?
 
   var debugLine: String {
-    "micro envoyé \(sentAudio) · images \(sentVideo) · reçus \(recvMessages) · son reçu \(recvAudio) · \(inputInfo)"
+    "micro envoyé \(sentAudio) · images \(sentVideo) · reçus \(recvMessages) · son reçu \(recvAudio) · taps \(taps) · relances \(restarts) · \(inputInfo)"
   }
 
   init(apiKey: String, onEvent: @escaping @Sendable (JarvisEvent) -> Void) {
@@ -82,7 +85,7 @@ final class JarvisLive: @unchecked Sendable {
           continue
         }
         do {
-          try startAudio()
+          try await startAudio()
         } catch {
           onEvent(.failed("Micro indisponible : " + error.localizedDescription))
           stop()
@@ -177,19 +180,32 @@ final class JarvisLive: @unchecked Sendable {
     }
   }
 
-  private func startAudio() throws {
+  private func startAudio() async throws {
     let session = AVAudioSession.sharedInstance()
-    try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+    try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .defaultToSpeaker])
     try session.setActive(true)
-    let input = engine.inputNode
-    try? input.setVoiceProcessingEnabled(true)
+    // Laisse l'iPhone basculer le son vers les lunettes avant de démarrer le moteur.
+    try? await Task.sleep(for: .milliseconds(600))
     engine.attach(player)
-    engine.connect(player, to: engine.mainMixerNode, format: playFormat)
-    let inFormat = input.outputFormat(forBus: 0)
-    let port = session.currentRoute.inputs.first?.portName ?? "?"
-    inputInfo = "\(port) \(Int(inFormat.sampleRate)) Hz"
+    try configureAndStartEngine()
+    observer = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+    ) { [weak self] _ in
+      self?.restartEngine()
+    }
+  }
+
+  private func configureAndStartEngine() throws {
+    let input = engine.inputNode
     input.removeTap(onBus: 0)
-    input.installTap(onBus: 0, bufferSize: 2048, format: inFormat) { @Sendable [weak self] buffer, _ in
+    engine.disconnectNodeOutput(player)
+    engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+    let route = AVAudioSession.sharedInstance().currentRoute
+    let inPort = route.inputs.first?.portName ?? "?"
+    let outPort = route.outputs.first?.portName ?? "?"
+    let inFormat = input.outputFormat(forBus: 0)
+    inputInfo = "\(inPort) \(Int(inFormat.sampleRate)) Hz → \(outPort)"
+    input.installTap(onBus: 0, bufferSize: 2048, format: nil) { @Sendable [weak self] buffer, _ in
       self?.processMic(buffer)
     }
     engine.prepare()
@@ -197,7 +213,15 @@ final class JarvisLive: @unchecked Sendable {
     player.play()
   }
 
+  private func restartEngine() {
+    guard !stopped else { return }
+    restarts += 1
+    engine.stop()
+    try? configureAndStartEngine()
+  }
+
   private func processMic(_ buffer: AVAudioPCMBuffer) {
+    taps += 1
     guard ready, !stopped, let task = ws else { return }
     let inCount = Int(buffer.frameLength)
     let inRate = buffer.format.sampleRate
@@ -251,6 +275,8 @@ final class JarvisLive: @unchecked Sendable {
     ready = false
     ws?.cancel(with: .normalClosure, reason: nil)
     ws = nil
+    if let observer { NotificationCenter.default.removeObserver(observer) }
+    observer = nil
     engine.inputNode.removeTap(onBus: 0)
     player.stop()
     engine.stop()
