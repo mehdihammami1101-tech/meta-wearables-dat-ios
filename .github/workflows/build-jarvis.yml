@@ -1,0 +1,89 @@
+name: Build Jarvis IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Bluetooth streaming + Jarvis
+        run: |
+          python3 - <<'EOF'
+          import pathlib, plistlib, sys
+          app = pathlib.Path('samples/CameraAccess/CameraAccess')
+          p = app / 'Info.plist'
+          d = plistlib.loads(p.read_bytes())
+          d.pop('NSLocalNetworkUsageDescription', None)
+          d.pop('NSBonjourServices', None)
+          modes = d.setdefault('UIBackgroundModes', [])
+          if 'external-accessory' not in modes:
+              modes.append('external-accessory')
+          d['UISupportedExternalAccessoryProtocols'] = ['com.meta.ar.wearable']
+          d['NSSpeechRecognitionUsageDescription'] = 'Jarvis transcrit ta question pour y repondre.'
+          d['CFBundleDisplayName'] = 'Jarvis'
+          p.write_bytes(plistlib.dumps(d))
+          e = app / 'CameraAccess.entitlements'
+          ed = plistlib.loads(e.read_bytes())
+          ed.pop('com.apple.developer.networking.HotspotConfiguration', None)
+          ed.pop('com.apple.developer.networking.wifi-info', None)
+          e.write_bytes(plistlib.dumps(ed))
+          v = app / 'Views' / 'CameraView.swift'
+          s = v.read_text()
+          def rep(a, b):
+              global s
+              if a not in s:
+                  sys.exit('missing: ' + a)
+              s = s.replace(a, b, 1)
+          rep('import MWDATCore\n', 'import AVFoundation\nimport MWDATCore\nimport Speech\n')
+          rep('  @State private var isLaunchingUpdate: Bool = false\n',
+              '  @State private var isLaunchingUpdate: Bool = false\n  @State var jarvis = JarvisAssistant()\n')
+          rep('        captureRow\n        anchoredPrimaryButton\n',
+              '        jarvisPanel\n        captureRow\n        anchoredPrimaryButton\n')
+          alert = '''    .navigationBarHidden(true)
+              .alert("Clé Gemini", isPresented: $jarvis.showKeyPrompt) {
+                SecureField("Colle ta clé ici", text: $jarvis.keyDraft)
+                Button("Enregistrer") { jarvis.saveKey() }
+                Button("Annuler", role: .cancel) {}
+              } message: {
+                Text("Colle ta clé API Gemini (Google AI Studio).")
+              }
+          '''
+          rep('    .navigationBarHidden(true)\n', alert)
+          s = s.replace('  @State private var viewModel: CameraViewModel', '  @State var viewModel: CameraViewModel', 1)
+          s += '\n' + pathlib.Path('jarvis/Jarvis.swift').read_text()
+          v.write_text(s)
+          print('patched')
+          EOF
+
+      - name: Build app (unsigned)
+        working-directory: samples/CameraAccess
+        run: |
+          set -o pipefail
+          xcodebuild -project CameraAccess.xcodeproj \
+            -scheme CameraAccess \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | grep -E "error:|BUILD" || true
+          test -d build/Build/Products/Release-iphoneos/CameraAccess.app
+
+      - name: Package IPA
+        working-directory: samples/CameraAccess
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/CameraAccess.app Payload/
+          zip -qr Jarvis.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-ipa
+          path: samples/CameraAccess/Jarvis.ipa
