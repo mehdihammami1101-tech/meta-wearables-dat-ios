@@ -17,6 +17,15 @@ final class JarvisLive: @unchecked Sendable {
   private let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
   private var ready = false
   private var stopped = false
+  private var sentAudio = 0
+  private var sentVideo = 0
+  private var recvMessages = 0
+  private var recvAudio = 0
+  private var inputInfo = "micro ?"
+
+  var debugLine: String {
+    "micro envoyé \(sentAudio) · images \(sentVideo) · reçus \(recvMessages) · son reçu \(recvAudio) · \(inputInfo)"
+  }
 
   init(apiKey: String, onEvent: @escaping @Sendable (JarvisEvent) -> Void) {
     self.apiKey = apiKey
@@ -66,7 +75,7 @@ final class JarvisLive: @unchecked Sendable {
     }
     var lastError = ""
     for model in models.prefix(3) {
-      for proactive in [true, false] {
+      for proactive in [false] {
         if stopped { return }
         if let error = await attempt(model: model, proactive: proactive) {
           lastError = model + " : " + error
@@ -83,6 +92,8 @@ final class JarvisLive: @unchecked Sendable {
         let short = model.replacingOccurrences(of: "models/", with: "")
         onEvent(.status("Jarvis t'écoute (" + short + ")"))
         receiveLoop()
+        let hello = ["realtimeInput": ["text": "Dis bonjour en une courte phrase pour montrer que tu m'entends bien."]]
+        ws?.send(.string(Self.json(hello))) { _ in }
         return
       }
     }
@@ -138,6 +149,7 @@ final class JarvisLive: @unchecked Sendable {
   }
 
   private func handle(_ obj: [String: Any]) {
+    recvMessages += 1
     if obj["goAway"] != nil {
       onEvent(.status("Gemini va bientôt couper la session."))
     }
@@ -152,6 +164,7 @@ final class JarvisLive: @unchecked Sendable {
         if let inline = part["inlineData"] as? [String: Any], let b64 = inline["data"] as? String,
           let data = Data(base64Encoded: b64)
         {
+          recvAudio += 1
           play(data)
         }
       }
@@ -173,6 +186,8 @@ final class JarvisLive: @unchecked Sendable {
     engine.attach(player)
     engine.connect(player, to: engine.mainMixerNode, format: playFormat)
     let inFormat = input.outputFormat(forBus: 0)
+    let port = session.currentRoute.inputs.first?.portName ?? "?"
+    inputInfo = "\(port) \(Int(inFormat.sampleRate)) Hz"
     input.removeTap(onBus: 0)
     input.installTap(onBus: 0, bufferSize: 2048, format: inFormat) { @Sendable [weak self] buffer, _ in
       self?.processMic(buffer)
@@ -183,34 +198,35 @@ final class JarvisLive: @unchecked Sendable {
   }
 
   private func processMic(_ buffer: AVAudioPCMBuffer) {
-    guard ready, !stopped, let task = ws, let input = buffer.floatChannelData else { return }
+    guard ready, !stopped, let task = ws else { return }
     let inCount = Int(buffer.frameLength)
-    let ratio = buffer.format.sampleRate / 16000
-    guard inCount > 0, ratio >= 1 else { return }
-    let outCount = Int(Double(inCount) / ratio)
-    let step = max(1, Int(ratio))
+    let inRate = buffer.format.sampleRate
+    guard inCount > 0, inRate > 0 else { return }
+    var mono = [Float](repeating: 0, count: inCount)
+    if let f = buffer.floatChannelData {
+      for i in 0..<inCount { mono[i] = f[0][i] }
+    } else if let p = buffer.int16ChannelData {
+      for i in 0..<inCount { mono[i] = Float(p[0][i]) / 32768 }
+    } else {
+      return
+    }
+    let outCount = Int(Double(inCount) * 16000 / inRate)
+    guard outCount > 0 else { return }
     var pcm = [Int16](repeating: 0, count: outCount)
     for j in 0..<outCount {
-      let start = Int(Double(j) * ratio)
-      var sum: Float = 0
-      var n = 0
-      var k = start
-      while k < min(start + step, inCount) {
-        sum += input[0][k]
-        n += 1
-        k += 1
-      }
-      let value = max(-1, min(1, n > 0 ? sum / Float(n) : 0))
-      pcm[j] = Int16(value * 32767)
+      let src = min(inCount - 1, Int(Double(j) * inRate / 16000))
+      pcm[j] = Int16(max(-1, min(1, mono[src])) * 32767)
     }
     let data = pcm.withUnsafeBytes { Data($0) }
     let msg = ["realtimeInput": ["audio": ["data": data.base64EncodedString(), "mimeType": "audio/pcm;rate=16000"]]]
+    sentAudio += 1
     task.send(.string(Self.json(msg))) { _ in }
   }
 
   func sendVideo(_ jpeg: Data) {
     guard ready, !stopped, let task = ws else { return }
     let msg = ["realtimeInput": ["video": ["data": jpeg.base64EncodedString(), "mimeType": "image/jpeg"]]]
+    sentVideo += 1
     task.send(.string(Self.json(msg))) { _ in }
   }
 
@@ -264,6 +280,7 @@ final class JarvisAssistant {
   var isLive: Bool = false
   var status: String = ""
   var transcript: String = ""
+  var debug: String = ""
   var showKeyPrompt: Bool = false
   var keyDraft: String = ""
 
@@ -306,6 +323,7 @@ final class JarvisAssistant {
         if let image = frame(), let jpeg = image.jpegData(compressionQuality: 0.5) {
           self.live?.sendVideo(jpeg)
         }
+        self.debug = self.live?.debugLine ?? ""
       }
     }
     await session.start()
@@ -348,6 +366,11 @@ extension CameraView {
             Text(jarvis.status)
               .font(.system(size: 12, weight: .semibold))
               .foregroundStyle(Color.white.opacity(0.8))
+            if !jarvis.debug.isEmpty {
+              Text(jarvis.debug)
+                .font(.system(size: 10))
+                .foregroundStyle(Color.white.opacity(0.6))
+            }
             if !jarvis.transcript.isEmpty {
               Text(jarvis.transcript)
                 .font(.system(size: 14))
