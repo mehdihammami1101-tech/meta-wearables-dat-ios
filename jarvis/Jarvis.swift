@@ -110,7 +110,7 @@ final class JarvisLive: @unchecked Sendable {
     task.maximumMessageSize = 16 * 1024 * 1024
     ws = task
     task.resume()
-    let prompt = "Tu es Jarvis, l'assistant vocal intégré à des lunettes connectées. Tu reçois en direct la voix de l'utilisateur et une image par seconde de ce qu'il voit. Réponds toujours en français, brièvement et naturellement, comme dans une vraie conversation. Si tu vois qu'il est en train de faire une erreur ou quelque chose de dangereux, interviens tout de suite, même s'il ne t'a rien demandé, et n'hésite pas à lui dire stop."
+    let prompt = "Tu es Jarvis, l'assistant vocal intégré à des lunettes connectées. Tu reçois en direct la voix de l'utilisateur et une image par seconde de ce qu'il voit. Réponds toujours en français, brièvement et naturellement, comme dans une vraie conversation. Si tu vois qu'il est en train de faire une erreur ou quelque chose de dangereux, interviens tout de suite, même s'il ne t'a rien demandé, et n'hésite pas à lui dire stop. Chaque image porte en haut à gauche, en jaune, la date et l'heure exactes de sa capture. Tu reçois aussi des messages [Info système] qui indiquent quand la caméra est coupée ou de nouveau active. Si la caméra est coupée, ne décris pas la scène comme si tu la voyais encore : dis que tu ne vois plus rien. Début de la session : " + JarvisAssistant.timeLabel(Date()) + "."
     var setup: [String: Any] = [
       "model": model,
       "generationConfig": ["responseModalities": ["AUDIO"]],
@@ -247,6 +247,15 @@ final class JarvisLive: @unchecked Sendable {
     task.send(.string(Self.json(msg))) { _ in }
   }
 
+  /// Ajoute une information au contexte sans déclencher de réponse.
+  func sendNote(_ text: String) {
+    guard ready, !stopped, let task = ws else { return }
+    let msg: [String: Any] = [
+      "clientContent": ["turns": [["role": "user", "parts": [["text": text]]]], "turnComplete": false]
+    ]
+    task.send(.string(Self.json(msg))) { _ in }
+  }
+
   func sendVideo(_ jpeg: Data) {
     guard ready, !stopped, let task = ws else { return }
     let msg = ["realtimeInput": ["video": ["data": jpeg.base64EncodedString(), "mimeType": "image/jpeg"]]]
@@ -316,6 +325,34 @@ final class JarvisAssistant {
 
   var apiKey: String { UserDefaults.standard.string(forKey: "geminiKey") ?? "" }
 
+  init() {
+    UserDefaults.standard.set(false, forKey: "jarvisLive")
+  }
+
+  nonisolated static func timeLabel(_ date: Date) -> String {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "fr_FR")
+    f.dateFormat = "dd/MM/yyyy HH:mm:ss"
+    return f.string(from: date)
+  }
+
+  /// Réduit l'image et y inscrit l'heure de capture.
+  static func stamp(_ image: UIImage, label: String) -> UIImage {
+    let scale = min(1, 640 / max(image.size.width, 1))
+    let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+      image.draw(in: CGRect(origin: .zero, size: size))
+      let attrs: [NSAttributedString.Key: Any] = [
+        .font: UIFont.monospacedDigitSystemFont(ofSize: 18, weight: .bold),
+        .foregroundColor: UIColor.yellow,
+        .backgroundColor: UIColor.black.withAlphaComponent(0.6),
+      ]
+      ((" " + label + " ") as NSString).draw(at: CGPoint(x: 8, y: 8), withAttributes: attrs)
+    }
+  }
+
   func saveKey() {
     UserDefaults.standard.set(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "geminiKey")
     keyDraft = ""
@@ -336,6 +373,7 @@ final class JarvisAssistant {
       return
     }
     isLive = true
+    UserDefaults.standard.set(true, forKey: "jarvisLive")
     transcript = ""
     newTurn = true
     let session = JarvisLive(apiKey: apiKey) { [weak self] event in
@@ -343,11 +381,27 @@ final class JarvisAssistant {
     }
     live = session
     videoTask = Task { [weak self] in
+      var lastImage: UIImage?
+      var lastFresh = Date()
+      var cameraOn = true
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(1))
         guard let self, self.isLive else { return }
-        if let image = frame(), let jpeg = image.jpegData(compressionQuality: 0.5) {
-          self.live?.sendVideo(jpeg)
+        let now = Date()
+        if let image = frame(), image !== lastImage {
+          lastImage = image
+          lastFresh = now
+          if !cameraOn {
+            cameraOn = true
+            self.live?.sendNote("[Info système " + Self.timeLabel(now) + "] La caméra est de nouveau active : les images sont en direct.")
+          }
+          let stamped = Self.stamp(image, label: Self.timeLabel(now))
+          if let jpeg = stamped.jpegData(compressionQuality: 0.5) {
+            self.live?.sendVideo(jpeg)
+          }
+        } else if cameraOn, now.timeIntervalSince(lastFresh) > 3 {
+          cameraOn = false
+          self.live?.sendNote("[Info système " + Self.timeLabel(now) + "] La caméra est coupée. La dernière image date de " + Self.timeLabel(lastFresh) + ". Tu ne vois plus rien en direct.")
         }
         self.debug = self.live?.debugLine ?? ""
       }
@@ -361,6 +415,7 @@ final class JarvisAssistant {
     live?.stop()
     live = nil
     isLive = false
+    UserDefaults.standard.set(false, forKey: "jarvisLive")
   }
 
   private func handle(_ event: JarvisEvent) {
