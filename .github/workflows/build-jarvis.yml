@@ -59,6 +59,15 @@ jobs:
           s = s.replace('  @State private var viewModel: CameraViewModel', '  @State var viewModel: CameraViewModel', 1)
           s += '\n' + pathlib.Path('jarvis/Jarvis.swift').read_text()
           v.write_text(s)
+          m = app / 'ViewModels' / 'CameraViewModel.swift'
+          t = m.read_text()
+          a1 = '  private func handleDidEnterBackground() {\n'
+          a2 = '        if UIApplication.shared.applicationState != .background,\n          activePreview == nil,'
+          if a1 not in t or a2 not in t:
+              sys.exit('missing in CameraViewModel')
+          t = t.replace(a1, a1 + '    if UserDefaults.standard.bool(forKey: "jarvisLive") { return }\n', 1)
+          t = t.replace(a2, '        if activePreview == nil,', 1)
+          m.write_text(t)
           print('patched')
           EOF
 
