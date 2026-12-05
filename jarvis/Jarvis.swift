@@ -1,77 +1,275 @@
-// MARK: - Jarvis (assistant vocal Gemini)
+// MARK: - Jarvis (conversation en direct avec Gemini Live)
 
-final class JarvisListener: @unchecked Sendable {
+enum JarvisEvent: Sendable {
+  case status(String)
+  case failed(String)
+  case said(String)
+  case turnComplete
+  case interrupted
+}
+
+final class JarvisLive: @unchecked Sendable {
+  private let apiKey: String
+  private let onEvent: @Sendable (JarvisEvent) -> Void
+  private var ws: URLSessionWebSocketTask?
   private let engine = AVAudioEngine()
-  private var request: SFSpeechAudioBufferRecognitionRequest?
-  private var task: SFSpeechRecognitionTask?
-  private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "fr-FR"))
-  private let lock = NSLock()
-  private var text = ""
+  private let player = AVAudioPlayerNode()
+  private let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
+  private var ready = false
+  private var stopped = false
 
-  static func requestPermissions() async -> Bool {
-    let speechOK = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-      SFSpeechRecognizer.requestAuthorization { @Sendable status in
-        c.resume(returning: status == .authorized)
-      }
-    }
-    let micOK = await AVAudioApplication.requestRecordPermission()
-    return speechOK && micOK
+  init(apiKey: String, onEvent: @escaping @Sendable (JarvisEvent) -> Void) {
+    self.apiKey = apiKey
+    self.onEvent = onEvent
   }
 
-  func start() throws {
+  static func requestMic() async -> Bool {
+    await AVAudioApplication.requestRecordPermission()
+  }
+
+  // Étape 1 : trouver les modèles « live » disponibles avec cette clé (sert aussi de test de connexion).
+  private func liveModels() async throws -> [String] {
+    var request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")!)
+    request.timeoutInterval = 20
+    request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+    let (data, response) = try await URLSession.shared.data(for: request)
+    let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    if let error = json?["error"] as? [String: Any] {
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      throw NSError(domain: "Gemini", code: code, userInfo: [NSLocalizedDescriptionKey: "Erreur Gemini \(code) : " + ((error["message"] as? String) ?? "inconnue")])
+    }
+    let models = json?["models"] as? [[String: Any]] ?? []
+    let banned = ["transcribe", "translat", "tts", "s2st"]
+    let names = models.compactMap { m -> String? in
+      guard let name = m["name"] as? String,
+        let methods = m["supportedGenerationMethods"] as? [String],
+        methods.contains("bidiGenerateContent"),
+        !banned.contains(where: { name.contains($0) })
+      else { return nil }
+      return name
+    }
+    return names.sorted(by: >)
+  }
+
+  func start() async {
+    let models: [String]
+    do {
+      onEvent(.status("Connexion à Gemini…"))
+      models = try await liveModels()
+    } catch {
+      onEvent(.failed("Pas de connexion à Gemini : " + error.localizedDescription))
+      return
+    }
+    guard !models.isEmpty else {
+      onEvent(.failed("Aucun modèle Gemini Live disponible avec cette clé."))
+      return
+    }
+    var lastError = ""
+    for model in models.prefix(3) {
+      for proactive in [true, false] {
+        if stopped { return }
+        if let error = await attempt(model: model, proactive: proactive) {
+          lastError = model + " : " + error
+          continue
+        }
+        do {
+          try startAudio()
+        } catch {
+          onEvent(.failed("Micro indisponible : " + error.localizedDescription))
+          stop()
+          return
+        }
+        ready = true
+        let short = model.replacingOccurrences(of: "models/", with: "")
+        onEvent(.status("Jarvis t'écoute (" + short + ")"))
+        receiveLoop()
+        return
+      }
+    }
+    onEvent(.failed("Connexion refusée. " + lastError))
+  }
+
+  private func attempt(model: String, proactive: Bool) async -> String? {
+    let urlString = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + apiKey
+    guard let url = URL(string: urlString) else { return "clé invalide" }
+    let task = URLSession.shared.webSocketTask(with: url)
+    task.maximumMessageSize = 16 * 1024 * 1024
+    ws = task
+    task.resume()
+    let prompt = "Tu es Jarvis, l'assistant vocal intégré à des lunettes connectées. Tu reçois en direct la voix de l'utilisateur et une image par seconde de ce qu'il voit. Réponds toujours en français, brièvement et naturellement, comme dans une vraie conversation. Si tu vois qu'il est en train de faire une erreur ou quelque chose de dangereux, interviens tout de suite, même s'il ne t'a rien demandé, et n'hésite pas à lui dire stop."
+    var setup: [String: Any] = [
+      "model": model,
+      "generationConfig": ["responseModalities": ["AUDIO"]],
+      "systemInstruction": ["parts": [["text": prompt]]],
+      "outputAudioTranscription": [String: Any](),
+    ]
+    if proactive {
+      setup["proactivity"] = ["proactiveAudio": true]
+    }
+    do {
+      try await task.send(.string(Self.json(["setup": setup])))
+      let message = try await task.receive()
+      if let obj = Self.parse(message), obj["setupComplete"] != nil {
+        return nil
+      }
+      task.cancel(with: .normalClosure, reason: nil)
+      return "réponse inattendue"
+    } catch {
+      let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+      task.cancel(with: .normalClosure, reason: nil)
+      return reason.isEmpty ? error.localizedDescription : reason
+    }
+  }
+
+  private func receiveLoop() {
+    guard let task = ws else { return }
+    task.receive { [weak self] result in
+      guard let self, !self.stopped else { return }
+      switch result {
+      case .success(let message):
+        if let obj = Self.parse(message) { self.handle(obj) }
+        self.receiveLoop()
+      case .failure(let error):
+        let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        self.onEvent(.failed("Connexion coupée : " + (reason.isEmpty ? error.localizedDescription : reason)))
+        self.stop()
+      }
+    }
+  }
+
+  private func handle(_ obj: [String: Any]) {
+    if obj["goAway"] != nil {
+      onEvent(.status("Gemini va bientôt couper la session."))
+    }
+    guard let content = obj["serverContent"] as? [String: Any] else { return }
+    if (content["interrupted"] as? Bool) == true {
+      player.stop()
+      player.play()
+      onEvent(.interrupted)
+    }
+    if let turn = content["modelTurn"] as? [String: Any], let parts = turn["parts"] as? [[String: Any]] {
+      for part in parts {
+        if let inline = part["inlineData"] as? [String: Any], let b64 = inline["data"] as? String,
+          let data = Data(base64Encoded: b64)
+        {
+          play(data)
+        }
+      }
+    }
+    if let out = content["outputTranscription"] as? [String: Any], let text = out["text"] as? String {
+      onEvent(.said(text))
+    }
+    if (content["turnComplete"] as? Bool) == true {
+      onEvent(.turnComplete)
+    }
+  }
+
+  private func startAudio() throws {
     let session = AVAudioSession.sharedInstance()
-    try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .defaultToSpeaker])
-    try session.setActive(true, options: .notifyOthersOnDeactivation)
-    let req = SFSpeechAudioBufferRecognitionRequest()
-    req.shouldReportPartialResults = true
-    request = req
-    setText("")
+    try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+    try session.setActive(true)
     let input = engine.inputNode
-    let format = input.outputFormat(forBus: 0)
+    try? input.setVoiceProcessingEnabled(true)
+    engine.attach(player)
+    engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+    let inFormat = input.outputFormat(forBus: 0)
     input.removeTap(onBus: 0)
-    input.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable [weak self] buffer, _ in
-      self?.request?.append(buffer)
+    input.installTap(onBus: 0, bufferSize: 2048, format: inFormat) { @Sendable [weak self] buffer, _ in
+      self?.processMic(buffer)
     }
     engine.prepare()
     try engine.start()
-    task = recognizer?.recognitionTask(with: req) { @Sendable [weak self] result, _ in
-      if let result {
-        self?.setText(result.bestTranscription.formattedString)
+    player.play()
+  }
+
+  private func processMic(_ buffer: AVAudioPCMBuffer) {
+    guard ready, !stopped, let task = ws, let input = buffer.floatChannelData else { return }
+    let inCount = Int(buffer.frameLength)
+    let ratio = buffer.format.sampleRate / 16000
+    guard inCount > 0, ratio >= 1 else { return }
+    let outCount = Int(Double(inCount) / ratio)
+    let step = max(1, Int(ratio))
+    var pcm = [Int16](repeating: 0, count: outCount)
+    for j in 0..<outCount {
+      let start = Int(Double(j) * ratio)
+      var sum: Float = 0
+      var n = 0
+      var k = start
+      while k < min(start + step, inCount) {
+        sum += input[0][k]
+        n += 1
+        k += 1
+      }
+      let value = max(-1, min(1, n > 0 ? sum / Float(n) : 0))
+      pcm[j] = Int16(value * 32767)
+    }
+    let data = pcm.withUnsafeBytes { Data($0) }
+    let msg = ["realtimeInput": ["audio": ["data": data.base64EncodedString(), "mimeType": "audio/pcm;rate=16000"]]]
+    task.send(.string(Self.json(msg))) { _ in }
+  }
+
+  func sendVideo(_ jpeg: Data) {
+    guard ready, !stopped, let task = ws else { return }
+    let msg = ["realtimeInput": ["video": ["data": jpeg.base64EncodedString(), "mimeType": "image/jpeg"]]]
+    task.send(.string(Self.json(msg))) { _ in }
+  }
+
+  private func play(_ pcm: Data) {
+    let count = pcm.count / 2
+    guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(count)),
+      let channel = buffer.floatChannelData
+    else { return }
+    buffer.frameLength = AVAudioFrameCount(count)
+    pcm.withUnsafeBytes { raw in
+      let samples = raw.bindMemory(to: Int16.self)
+      for i in 0..<count {
+        channel[0][i] = Float(Int16(littleEndian: samples[i])) / 32768
       }
     }
+    player.scheduleBuffer(buffer, completionHandler: nil)
   }
 
-  func stop() -> String {
-    engine.stop()
+  func stop() {
+    if stopped { return }
+    stopped = true
+    ready = false
+    ws?.cancel(with: .normalClosure, reason: nil)
+    ws = nil
     engine.inputNode.removeTap(onBus: 0)
-    request?.endAudio()
-    task?.cancel()
-    request = nil
-    task = nil
-    lock.lock()
-    defer { lock.unlock() }
-    return text
+    player.stop()
+    engine.stop()
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
   }
 
-  private func setText(_ value: String) {
-    lock.lock()
-    text = value
-    lock.unlock()
+  private static func json(_ object: [String: Any]) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: object) else { return "{}" }
+    return String(data: data, encoding: .utf8) ?? "{}"
+  }
+
+  private static func parse(_ message: URLSessionWebSocketTask.Message) -> [String: Any]? {
+    let data: Data?
+    switch message {
+    case .data(let d): data = d
+    case .string(let s): data = s.data(using: .utf8)
+    @unknown default: data = nil
+    }
+    guard let data else { return nil }
+    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
   }
 }
 
 @Observable
 @MainActor
 final class JarvisAssistant {
-  enum Phase { case idle, listening, thinking }
-
-  var phase: Phase = .idle
-  var lastAnswer: String = ""
+  var isLive: Bool = false
+  var status: String = ""
+  var transcript: String = ""
   var showKeyPrompt: Bool = false
   var keyDraft: String = ""
 
-  @ObservationIgnored private let listener = JarvisListener()
-  @ObservationIgnored private let synth = AVSpeechSynthesizer()
+  @ObservationIgnored private var live: JarvisLive?
+  @ObservationIgnored private var videoTask: Task<Void, Never>?
+  @ObservationIgnored private var newTurn = true
 
   var apiKey: String { UserDefaults.standard.string(forKey: "geminiKey") ?? "" }
 
@@ -80,83 +278,63 @@ final class JarvisAssistant {
     keyDraft = ""
   }
 
-  func tap(image: UIImage?) async {
-    switch phase {
-    case .idle:
-      synth.stopSpeaking(at: .immediate)
-      if apiKey.isEmpty {
-        showKeyPrompt = true
-        return
-      }
-      guard await JarvisListener.requestPermissions() else {
-        say("Autorise le micro et la reconnaissance vocale dans les réglages.")
-        return
-      }
-      do {
-        try listener.start()
-        phase = .listening
-      } catch {
-        say("Je n'arrive pas à utiliser le micro.")
-      }
-    case .listening:
-      try? await Task.sleep(for: .milliseconds(400))
-      let question = listener.stop()
-      guard !question.isEmpty else {
-        phase = .idle
-        say("Je n'ai rien entendu.")
-        return
-      }
-      phase = .thinking
-      let answer: String
-      do {
-        answer = try await ask(question, image: image)
-      } catch {
-        answer = "Erreur : " + error.localizedDescription
-      }
-      lastAnswer = answer
-      phase = .idle
-      say(answer)
-    case .thinking:
-      break
+  func toggle(frame: @escaping @MainActor @Sendable () -> UIImage?) async {
+    if isLive {
+      stop()
+      status = "Jarvis est en pause."
+      return
     }
+    if apiKey.isEmpty {
+      showKeyPrompt = true
+      return
+    }
+    guard await JarvisLive.requestMic() else {
+      status = "Autorise le micro pour Jarvis dans Réglages."
+      return
+    }
+    isLive = true
+    transcript = ""
+    newTurn = true
+    let session = JarvisLive(apiKey: apiKey) { [weak self] event in
+      Task { @MainActor in self?.handle(event) }
+    }
+    live = session
+    videoTask = Task { [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(1))
+        guard let self, self.isLive else { return }
+        if let image = frame(), let jpeg = image.jpegData(compressionQuality: 0.5) {
+          self.live?.sendVideo(jpeg)
+        }
+      }
+    }
+    await session.start()
   }
 
-  private func say(_ text: String) {
-    let session = AVAudioSession.sharedInstance()
-    try? session.setCategory(.playback, mode: .spokenAudio, options: [])
-    try? session.setActive(true)
-    let utterance = AVSpeechUtterance(string: text)
-    utterance.voice = AVSpeechSynthesisVoice(language: "fr-FR")
-    synth.speak(utterance)
+  func stop() {
+    videoTask?.cancel()
+    videoTask = nil
+    live?.stop()
+    live = nil
+    isLive = false
   }
 
-  private func ask(_ question: String, image: UIImage?) async throws -> String {
-    var parts: [[String: Any]] = []
-    if let image, let jpeg = image.jpegData(compressionQuality: 0.7) {
-      parts.append(["inline_data": ["mime_type": "image/jpeg", "data": jpeg.base64EncodedString()]])
+  private func handle(_ event: JarvisEvent) {
+    switch event {
+    case .status(let text):
+      status = text
+    case .failed(let text):
+      stop()
+      status = text
+    case .said(let text):
+      if newTurn {
+        transcript = ""
+        newTurn = false
+      }
+      transcript += text
+    case .turnComplete, .interrupted:
+      newTurn = true
     }
-    parts.append(["text": question])
-    let prompt = "Tu es Jarvis, un assistant vocal dans des lunettes connectées. L'image jointe est ce que voit l'utilisateur en ce moment. Réponds en français, en deux ou trois phrases courtes, sans listes ni mise en forme, car ta réponse sera lue à voix haute."
-    let body: [String: Any] = [
-      "system_instruction": ["parts": [["text": prompt]]],
-      "contents": [["role": "user", "parts": parts]],
-    ]
-    var request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent")!)
-    request.httpMethod = "POST"
-    request.timeoutInterval = 30
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-    request.httpBody = try JSONSerialization.data(withJSONObject: body)
-    let (data, _) = try await URLSession.shared.data(for: request)
-    let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-    if let error = json?["error"] as? [String: Any] {
-      return "Erreur Gemini : " + ((error["message"] as? String) ?? "inconnue")
-    }
-    let candidates = json?["candidates"] as? [[String: Any]]
-    let content = candidates?.first?["content"] as? [String: Any]
-    let textParts = content?["parts"] as? [[String: Any]] ?? []
-    let text = textParts.compactMap { $0["text"] as? String }.joined(separator: " ")
-    return text.isEmpty ? "Je n'ai pas de réponse." : text
   }
 }
 
@@ -165,30 +343,37 @@ extension CameraView {
   var jarvisPanel: some View {
     if viewModel.isStreaming {
       VStack(spacing: 8) {
-        if jarvis.phase == .listening || !jarvis.lastAnswer.isEmpty {
-          Text(jarvis.phase == .listening ? "J'écoute… appuie sur Envoyer quand tu as fini." : jarvis.lastAnswer)
-            .font(.system(size: 14))
-            .foregroundStyle(.white)
-            .multilineTextAlignment(.center)
-            .lineLimit(6)
-            .padding(10)
-            .frame(maxWidth: .infinity)
-            .background(.ultraThinMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
+        if jarvis.isLive || !jarvis.status.isEmpty {
+          VStack(spacing: 4) {
+            Text(jarvis.status)
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundStyle(Color.white.opacity(0.8))
+            if !jarvis.transcript.isEmpty {
+              Text(jarvis.transcript)
+                .font(.system(size: 14))
+                .foregroundStyle(.white)
+                .lineLimit(5)
+            }
+          }
+          .multilineTextAlignment(.center)
+          .padding(10)
+          .frame(maxWidth: .infinity)
+          .background(.ultraThinMaterial)
+          .clipShape(RoundedRectangle(cornerRadius: 14))
         }
         HStack(spacing: 10) {
           Button {
-            Task { await jarvis.tap(image: viewModel.currentVideoFrame) }
+            let vm = viewModel
+            Task { await jarvis.toggle(frame: { vm.currentVideoFrame }) }
           } label: {
-            Label(jarvisTitle, systemImage: jarvis.phase == .listening ? "waveform" : "sparkles")
+            Label(jarvis.isLive ? "Arrêter Jarvis" : "Parler à Jarvis", systemImage: jarvis.isLive ? "stop.fill" : "waveform")
               .font(.system(size: 16, weight: .semibold))
               .foregroundStyle(.white)
               .frame(maxWidth: .infinity)
               .frame(height: 50)
-              .background(jarvis.phase == .listening ? Color.blue.opacity(0.7) : Color.white.opacity(0.18))
+              .background(jarvis.isLive ? Color.red.opacity(0.6) : Color.blue.opacity(0.6))
               .clipShape(Capsule())
           }
-          .disabled(jarvis.phase == .thinking)
           Button {
             jarvis.keyDraft = ""
             jarvis.showKeyPrompt = true
@@ -201,14 +386,6 @@ extension CameraView {
           }
         }
       }
-    }
-  }
-
-  var jarvisTitle: String {
-    switch jarvis.phase {
-    case .idle: return "Jarvis"
-    case .listening: return "Envoyer"
-    case .thinking: return "Réflexion…"
     }
   }
 }
