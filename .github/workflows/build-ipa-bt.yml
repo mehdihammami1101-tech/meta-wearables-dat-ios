@@ -1,0 +1,51 @@
+name: Build CameraAccess IPA (Bluetooth)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Switch streaming to Bluetooth Classic
+        working-directory: samples/CameraAccess/CameraAccess
+        run: |
+          P=Info.plist
+          /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" $P || true
+          /usr/libexec/PlistBuddy -c "Delete :NSBonjourServices" $P || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes: string external-accessory" $P
+          /usr/libexec/PlistBuddy -c "Add :UISupportedExternalAccessoryProtocols array" $P
+          /usr/libexec/PlistBuddy -c "Add :UISupportedExternalAccessoryProtocols:0 string com.meta.ar.wearable" $P
+          /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.networking.HotspotConfiguration" CameraAccess.entitlements || true
+          /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.networking.wifi-info" CameraAccess.entitlements || true
+          cat $P
+
+      - name: Build app (unsigned)
+        working-directory: samples/CameraAccess
+        run: |
+          xcodebuild -project CameraAccess.xcodeproj \
+            -scheme CameraAccess \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        working-directory: samples/CameraAccess
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/CameraAccess.app Payload/
+          zip -qr CameraAccess-BT.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CameraAccess-BT-ipa
+          path: samples/CameraAccess/CameraAccess-BT.ipa
